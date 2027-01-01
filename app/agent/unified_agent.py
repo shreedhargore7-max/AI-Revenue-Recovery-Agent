@@ -25,7 +25,7 @@ from app.monitoring.logger import create_request_id, log_event
 # AI
 # ============================================================
 
-from app.chat.gemini_client import generate_answer
+from app.chat.llm_client import generate_answer
 
 
 # ============================================================
@@ -408,32 +408,18 @@ def router_node(state: AgentState):
         print("[ROUTER] Context follow-up detected.")
         print("[ROUTER] Previous tool:", previous_tool)
 
-    # ========================================================
-    # REVENUE RECOVERY FOLLOW-UP
-    # ========================================================
-    elif (
-        previous_tool == "revenue_recovery"
-        and extract_payment_id(question)
-        and any(
-            phrase in q
-            for phrase in [
-                "why is",
-                "why does",
-                "why was",
-                "why is this risky",
-                "why is it risky",
-                "risk reason",
-                "risk reasons",
-                "explain this payment",
-                "explain the payment",
-                "tell me about this payment",
-                "what is wrong with",
-                "what's wrong with",
-            ]
+    # A question about one payment's risk ("Why is pay_X risky?"), asked
+    # directly or as a follow-up to a recovery answer.
+    elif extract_payment_id(question) and (
+        "risk" in q
+        or (
+            previous_tool == "revenue_recovery"
+            and any(word in q for word in ["why", "explain", "wrong", "tell me"])
         )
     ):
+
         selected = "revenue_recovery"
-        print("[ROUTER] Revenue-recovery follow-up detected.")
+
 
     # ========================================================
     # REVENUE RECOVERY
@@ -668,8 +654,10 @@ def pdf_node(state: AgentState):
         )
 
 
-        state["tool_result"] = str(
-            result
+        state["tool_result"] = (
+            "\n\n".join(result)
+            if result
+            else "No PDF has been added yet. Upload one in the sidebar."
         )
         log_event(request_id, "PDF_SEARCH_COMPLETED", "PDF/RAG search completed")
 
@@ -1416,6 +1404,12 @@ def answer_node(state: AgentState):
         return state
 
 
+    # Recovery figures are computed by code. They go to the user as they
+    # are, so a language model can never change an amount or a payment ID.
+    if tool == "revenue_recovery":
+        state["answer"] = tool_result
+        return state
+
     # ========================================================
     # NORMAL AI
     # ========================================================
@@ -1458,6 +1452,7 @@ RULES:
 7. Do not claim that a tool was used if it was not used.
 
 8. For Razorpay information, only use the supplied Razorpay result.
+   Razorpay amounts are in paise: divide by 100 and show rupees.
 
 9. If a Razorpay result contains zero records, clearly say that
    no records were found.

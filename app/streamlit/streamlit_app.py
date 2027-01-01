@@ -36,8 +36,18 @@ from app.monitoring.logger import (
 
 from app.agent.unified_agent import graph
 
-from app.revenue_recovery.approval import (
-    build_approval_request,
+from app.chat_history.chat_history_tool import save_chat
+
+from app.config import is_dry_run
+
+from app.rag.rag_tool import index_pdf
+
+from app.revenue_recovery.agent_node import (
+    build_recovery_plan_answer,
+)
+
+from app.revenue_recovery.end_to_end import (
+    execute_recovery_plan,
 )
 from app.revenue_recovery.audit import (
     record_recovery_event,
@@ -73,7 +83,7 @@ from app.agent.mcp_tools import (
 # ============================================================
 
 st.set_page_config(
-    page_title="Intelligent AI Assistant",
+    page_title="AI Revenue Recovery Agent",
     page_icon="🤖",
     layout="wide",
 )
@@ -84,11 +94,11 @@ st.set_page_config(
 # ============================================================
 
 st.title(
-    "🤖 Intelligent AI Assistant"
+    "💰 AI Revenue Recovery Agent"
 )
 
 st.caption(
-    "Memory • PDF RAG • Chat History • Razorpay MCP • AI"
+    "Finds failed payments, explains the risk, and recovers them only after you approve"
 )
 
 
@@ -118,13 +128,25 @@ if "current_request_id" not in st.session_state:
 
 with st.sidebar:
 
+    if is_dry_run():
+
+        st.info(
+            "🧪 Practice mode: nothing is sent to Razorpay."
+        )
+
+    else:
+
+        st.warning(
+            "🔴 Live mode: approved actions are sent to Razorpay."
+        )
+
     st.header(
         "⚙️ Chat Controls"
     )
 
     if st.button(
         "🗑️ Clear Chat",
-        use_container_width=True
+        width="stretch"
     ):
 
         st.session_state.messages = []
@@ -166,6 +188,35 @@ with st.sidebar:
     st.write(
         "✨ General AI"
     )
+
+    st.divider()
+
+    st.subheader(
+        "📄 Ask about a PDF"
+    )
+
+    uploaded_pdf = st.file_uploader(
+        "Upload a PDF",
+        type="pdf",
+        label_visibility="collapsed",
+    )
+
+    if (
+        uploaded_pdf
+        and st.session_state.get("indexed_pdf") != uploaded_pdf.file_id
+    ):
+
+        with st.spinner("Reading the PDF..."):
+
+            try:
+
+                index_pdf(uploaded_pdf)
+                st.session_state.indexed_pdf = uploaded_pdf.file_id
+                st.success(f"Added {uploaded_pdf.name}")
+
+            except Exception as error:
+
+                st.error(f"Could not read this PDF: {error}")
 
     st.divider()
 
@@ -237,9 +288,9 @@ def extract_amount(text):
 
     patterns = [
 
-        r"(?:₹|rs\.?|inr)\s*([0-9]+(?:\.[0-9]+)?)",
+        r"(?:₹|rs\.?|inr)\s*([0-9][0-9,]*(?:\.[0-9]+)?)",
 
-        r"([0-9]+(?:\.[0-9]+)?)\s*(?:rupees|rs|inr)",
+        r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:rupees|rs|inr)",
 
     ]
 
@@ -254,7 +305,7 @@ def extract_amount(text):
         if match:
 
             value = float(
-                match.group(1)
+                match.group(1).replace(",", "")
             )
 
             if value.is_integer():
@@ -454,6 +505,7 @@ def detect_razorpay_write_action(question):
         (
             "create" in q
             and "payment link" in q
+            and "upi" not in q
         )
         or
         (
@@ -519,13 +571,16 @@ def detect_razorpay_write_action(question):
             question
         )
 
+        if amount is None:
+
+            return {
+                "error": "Please provide the refund amount."
+            }
+
         arguments = {
-            "payment_id": payment_id
+            "payment_id": payment_id,
+            "amount": amount,
         }
-
-        if amount is not None:
-
-            arguments["amount"] = amount
 
         return {
 
@@ -764,10 +819,6 @@ def detect_razorpay_write_action(question):
         if "email" in q:
 
             medium = "email"
-
-        elif "whatsapp" in q:
-
-            medium = "whatsapp"
 
         return {
 
@@ -1358,101 +1409,45 @@ def is_revenue_recovery_request(question):
 
 def build_recovery_write_action(result):
 
-    analysis = result.get(
-        "recovery_analysis",
-        {}
-    )
+    plan = result.get("recovery_analysis", {}).get("recovery_plan", {})
+    opportunity = plan.get("opportunity")
 
-    decisions = analysis.get(
-        "prioritized_decisions",
-        []
-    )
+    if not opportunity:
+        return {"error": build_recovery_plan_answer(plan)}
 
-    if not decisions:
-        return {
-            "error": (
-                "No recovery opportunity was identified."
-            )
-        }
-
-    top = decisions[0]
-
-    if not top.get(
-        "requires_approval",
-        False
-    ):
-        return {
-            "error": (
-                "The highest-priority transaction is not "
-                "eligible for an approved recovery action."
-            )
-        }
-
-    payment_id = top.get(
-        "payment_id"
-    )
-
-    amount = top.get(
-        "amount"
-    )
-
-    if not payment_id or amount in (
-        None,
-        0,
-    ):
-        return {
-            "error": (
-                "The recovery recommendation is missing "
-                "the payment ID or amount."
-            )
-        }
-
-    approval_request = build_approval_request(
-        payment={
-            "payment_id": payment_id,
-            "amount": amount,
-            "currency": "INR",
-        },
-        decision=top,
-    )
-
-    if not approval_request.get(
-        "requires_approval"
-    ):
-        return {
-            "error": (
-                "Recovery approval policy rejected this action."
-            )
-        }
+    payment = opportunity["payment"]
 
     return {
         "tool": "create_payment_link",
-        "arguments": {
-            "amount": int(
-                float(amount)
-            ),
-            "currency": "INR",
-            "description": (
-                "Revenue recovery payment link for "
-                f"{payment_id}"
-            ),
-            "reference_id": payment_id,
-        },
-        "label": (
-            "Create Razorpay Recovery Payment Link"
-        ),
         "recovery": True,
-        "payment_id": payment_id,
-        "amount": amount,
-        "priority": top.get(
-            "priority",
-            "HIGH"
-        ),
-        "reason": top.get(
-            "reason",
-            "Recovery opportunity identified by the revenue-recovery agent."
-        ),
+        "plan": plan,
+        "payment_id": payment["payment_id"],
+        "amount": payment["amount"],
+        "reason": opportunity["decision"]["reason"],
     }
+
+
+def run_approved_recovery(action):
+    """Returns (message for the user, raw Razorpay result or None)."""
+
+    outcome = execute_recovery_plan(
+        action["plan"],
+        approved=True,
+        dry_run=is_dry_run(),
+    )
+    link = f"a ₹{action['amount']:,.2f} payment link for `{action['payment_id']}`"
+
+    if outcome["status"] == "EXECUTED":
+        return f"✅ **Created {link}.**", outcome["result"]
+
+    if outcome["status"] == "DRY_RUN":
+        return (
+            f"🧪 **Practice mode: this would create {link}.**\n\n"
+            "Nothing was sent to Razorpay. To send real requests, set the "
+            "Razorpay keys and `RAZORPAY_DRY_RUN=false` in `.env`."
+        ), None
+
+    return f"❌ **Recovery not completed.** {outcome['reason']}", None
 
 
 # ============================================================
@@ -1565,68 +1560,53 @@ if user_question:
                             )
                         )
 
-                        result = (
-                            execute_confirmed_razorpay_action(
+                        if pending.get("recovery"):
+
+                            answer, result = run_approved_recovery(
                                 pending
                             )
-                        )
+
+                        elif is_dry_run():
+
+                            answer, result = (
+                                "🧪 **Practice mode.** "
+                                "Nothing was sent to Razorpay."
+                            ), None
+
+                        else:
+
+                            result = execute_confirmed_razorpay_action(
+                                pending
+                            )
+                            answer = (
+                                "✅ **Razorpay operation "
+                                "completed successfully.**"
+                            )
 
                         selected_tool = (
                             f"razorpay.{pending['tool']}"
                         )
 
-                        answer = (
-                            "✅ **Razorpay operation "
-                            "completed successfully.**"
-                        )
-
-                        log_event(
-                            request_id,
-                            "RAZORPAY_OPERATION_COMPLETED",
-                            pending.get(
-                                "tool",
-                                ""
-                            )
-                        )
-
-                        if pending.get(
-                            "recovery",
-                            False
-                        ):
-
-                            record_recovery_event(
-                                event_type="RECOVERY_EXECUTED",
-                                payment_id=pending.get(
-                                    "payment_id"
-                                ),
-                                action=pending.get(
-                                    "tool"
-                                ),
-                                status="EXECUTED",
-                                amount=pending.get(
-                                    "amount"
-                                ),
-                                details=str(
-                                    result
-                                ),
-                            )
-
                         st.markdown(
                             answer
                         )
 
-                        st.caption(
-                            f"🔧 Tool used: {selected_tool}"
-                        )
+                        if result is not None:
 
-                        with st.expander(
-                            "💳 Razorpay MCP Result"
-                        ):
-
-                            st.code(
-                                str(result),
-                                language="json"
+                            log_event(
+                                request_id,
+                                "RAZORPAY_OPERATION_COMPLETED",
+                                pending["tool"]
                             )
+
+                            with st.expander(
+                                "💳 Razorpay MCP Result"
+                            ):
+
+                                st.code(
+                                    str(result),
+                                    language="json"
+                                )
 
 
                     except Exception as e:
@@ -1672,6 +1652,13 @@ if user_question:
             "do not",
 
         }:
+
+            if pending.get("recovery"):
+
+                execute_recovery_plan(
+                    pending["plan"],
+                    approved=False,
+                )
 
             answer = (
                 "❌ **Razorpay operation cancelled.**\n\n"
@@ -1800,6 +1787,10 @@ if user_question:
                                 {}
                             )
 
+                            st.session_state.previous_tool = (
+                                "revenue_recovery"
+                            )
+
                             display_recovery_dashboard(
                                 recovery_analysis
                             )
@@ -1834,34 +1825,16 @@ if user_question:
                                     write_action
                                 )
 
-                                risk_summary = (
-                                    recovery_analysis.get(
-                                        "risk_summary",
-                                        {}
-                                    )
-                                )
-
-                                answer_lines = [
-                                    "⚠️ **Recovery approval required**",
-                                    "",
-                                    f"**Payment:** `{write_action['payment_id']}`",
-                                    f"**Amount:** `₹{write_action['amount']}`",
-                                    f"**Priority:** `{write_action['priority']}`",
-                                    f"**Total potential revenue at risk:** `₹{risk_summary.get('total_revenue_at_risk', 0)}`",
-                                    "",
-                                    f"**Reason:** {write_action['reason']}",
-                                    "",
-                                    "**Recommended action:** Create a Razorpay recovery payment link.",
-                                    "",
-                                    "This operation will modify your Razorpay account.",
-                                    "",
-                                    "**Do you want to continue?**",
-                                    "",
-                                    "Type **YES** to execute or **NO** to cancel.",
-                                ]
-
                                 answer = "\n".join(
-                                    answer_lines
+                                    [
+                                        build_recovery_plan_answer(
+                                            write_action["plan"]
+                                        ),
+                                        "",
+                                        "**Create a Razorpay payment link for this payment?**",
+                                        "",
+                                        "Type **YES** to approve or **NO** to cancel.",
+                                    ]
                                 )
 
                                 st.markdown(
@@ -1886,9 +1859,7 @@ if user_question:
                                     amount=write_action[
                                         "amount"
                                     ],
-                                    details=write_action[
-                                        "reason"
-                                    ],
+                                    details=write_action["reason"],
                                 )
 
                                 save_message(
@@ -2199,6 +2170,14 @@ if user_question:
                             str(e)
                         )
 
+
+            # Payment data stays out of the searchable chat history.
+            if not selected_tool.startswith(("razorpay", "revenue_recovery")):
+
+                save_chat(
+                    user_question,
+                    answer
+                )
 
             save_message(
                 "assistant",

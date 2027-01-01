@@ -1,180 +1,123 @@
+"""The path the app uses: plan -> approval -> guardrails -> execution."""
+
+import json
+
+import pytest
+
+from app.revenue_recovery import audit
+from app.revenue_recovery.agent_node import (
+    analyze_revenue_recovery,
+    load_sample_payments,
+)
 from app.revenue_recovery.end_to_end import (
-    analyze_recovery_request,
-    select_top_opportunity,
-    build_top_approval_request,
-    run_end_to_end_recovery,
+    execute_recovery_plan,
+    load_executed_operations,
+    plan_recovery,
 )
 
 
-def sample_payments():
+def payment(payment_id, amount, failed_attempts):
+    return {
+        "payment_id": payment_id,
+        "amount": amount,
+        "currency": "INR",
+        "status": "failed",
+        "failed_attempts": failed_attempts,
+        "attempts": failed_attempts + 1,
+        "previous_successes": 4,
+    }
 
+
+OVER_LIMIT = payment("pay_OVERLIMIT", 20000, failed_attempts=4)
+RECOVERABLE = payment("pay_RECOVERABLE", 8500, failed_attempts=2)
+
+
+@pytest.fixture
+def plan():
+    return plan_recovery(analyze_revenue_recovery([OVER_LIMIT, RECOVERABLE]))
+
+
+class Executor:
+    def __init__(self, result=None):
+        self.calls = []
+        self.result = result or {"success": True, "link": "plink_1"}
+
+    def __call__(self, payment, action):
+        self.calls.append(payment["payment_id"])
+        return self.result
+
+
+def audit_events():
     return [
-        {
-            "payment_id": "pay_E2E001",
-            "amount": 20000,
-            "currency": "INR",
-            "status": "failed",
-            "failed_attempts": 4,
-            "attempts": 5,
-            "previous_successes": 6,
-        },
-        {
-            "payment_id": "pay_E2E002",
-            "amount": 500,
-            "currency": "INR",
-            "status": "created",
-            "failed_attempts": 0,
-            "attempts": 1,
-            "previous_successes": 0,
-        },
+        json.loads(line)["event_type"]
+        for line in audit.AUDIT_FILE.read_text(encoding="utf-8").splitlines()
     ]
 
 
-def test_end_to_end_analysis():
+def test_plan_skips_payment_over_the_attempt_limit(plan):
+    assert plan["opportunity"]["payment"]["payment_id"] == "pay_RECOVERABLE"
+    assert [item["payment_id"] for item in plan["skipped"]] == ["pay_OVERLIMIT"]
+    assert "maximum allowed failed" in plan["skipped"][0]["reason"]
 
-    result = analyze_recovery_request(
-        sample_payments()
+
+def test_demo_data_has_a_recoverable_payment():
+    plan = plan_recovery(analyze_revenue_recovery(load_sample_payments()))
+    assert plan["opportunity"]["payment"]["payment_id"] == "pay_DEMO003"
+    assert len(plan["skipped"]) == 4
+
+
+def test_nothing_runs_without_approval(plan):
+    executor = Executor()
+    outcome = execute_recovery_plan(
+        plan, approved=False, dry_run=False, executor=executor
     )
-
-    assert result["risk_results"]
-
-    assert result["root_cause_results"]
-
-    assert result["decisions"]
+    assert outcome["status"] == "REJECTED"
+    assert executor.calls == []
+    assert audit_events() == ["RECOVERY_REJECTED"]
 
 
-def test_top_opportunity():
-
-    analysis = analyze_recovery_request(
-        sample_payments()
+def test_dry_run_sends_nothing(plan):
+    executor = Executor()
+    outcome = execute_recovery_plan(
+        plan, approved=True, dry_run=True, executor=executor
     )
+    assert outcome["status"] == "DRY_RUN"
+    assert outcome["executed"] is False
+    assert executor.calls == []
+    assert load_executed_operations() == set()
 
-    top = select_top_opportunity(
-        analysis
+
+def test_same_payment_is_never_recovered_twice(plan):
+    executor = Executor()
+    first = execute_recovery_plan(
+        plan, approved=True, dry_run=False, executor=executor
     )
-
-    assert top is not None
-
-    assert (
-        top["payment_id"]
-        == "pay_E2E001"
+    second = execute_recovery_plan(
+        plan, approved=True, dry_run=False, executor=executor
     )
+    assert first["status"] == "EXECUTED"
+    assert second["status"] == "BLOCKED"
+    assert executor.calls == ["pay_RECOVERABLE"]
+
+    # The next plan moves on and says why.
+    next_plan = plan_recovery(analyze_revenue_recovery([RECOVERABLE]))
+    assert next_plan["opportunity"] is None
+    assert "already created" in next_plan["skipped"][0]["reason"]
 
 
-def test_approval_request():
-
-    analysis = analyze_recovery_request(
-        sample_payments()
+def test_failure_is_reported_as_failure_and_can_be_retried(plan):
+    failing = Executor({"success": False, "reason": "401 Unauthorized"})
+    outcome = execute_recovery_plan(
+        plan, approved=True, dry_run=False, executor=failing
     )
-
-    approval = build_top_approval_request(
-        sample_payments(),
-        analysis,
-    )
-
-    assert approval is not None
-
-    assert (
-        approval["payment_id"]
-        == "pay_E2E001"
-    )
-
-    assert (
-        approval["requires_approval"]
-        is True
-    )
+    assert outcome["status"] == "FAILED"
+    assert outcome["executed"] is False
+    assert "401" in outcome["reason"]
+    assert load_executed_operations() == set()
+    assert audit_events() == ["RECOVERY_EXECUTION_FAILED"]
 
 
-def test_rejected_end_to_end():
-
-    result = run_end_to_end_recovery(
-        sample_payments(),
-        approved=False,
-        dry_run=True,
-    )
-
-    assert (
-        result["approval"]["approved"]
-        is False
-    )
-
-    assert (
-        result["execution"]
-        is not None
-    )
-
-    assert (
-        result["execution"]["executed"]
-        is False
-    )
-
-
-def test_approved_dry_run():
-
-    result = run_end_to_end_recovery(
-        sample_payments(),
-        approved=True,
-        dry_run=True,
-    )
-
-    assert (
-        result["approval"]["approved"]
-        is True
-    )
-
-    assert (
-        result["execution"]["mode"]
-        == "dry_run"
-    )
-
-    assert (
-        result["execution"]["executed"]
-        is False
-    )
-
-
-def test_mock_live_execution():
-
-    calls = []
-
-    def mock_executor(
-        payment,
-        action,
-    ):
-
-        calls.append({
-            "payment_id":
-                payment["payment_id"],
-            "action":
-                action,
-        })
-
-        return {
-            "success": True,
-            "executed": True,
-            "mode": "mock_live",
-        }
-
-    result = run_end_to_end_recovery(
-        sample_payments(),
-        approved=True,
-        dry_run=False,
-        executor=mock_executor,
-    )
-
-    assert (
-        result["execution"]["executed"]
-        is True
-    )
-
-    assert (
-        result["execution"]["mode"]
-        == "mock_live"
-    )
-
-    assert len(calls) == 1
-
-    assert (
-        calls[0]["payment_id"]
-        == "pay_E2E001"
-    )
+def test_nothing_to_recover():
+    plan = plan_recovery(analyze_revenue_recovery([OVER_LIMIT]))
+    outcome = execute_recovery_plan(plan, approved=True, dry_run=False)
+    assert outcome["status"] == "NO_OPPORTUNITY"

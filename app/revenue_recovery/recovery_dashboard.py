@@ -127,9 +127,19 @@ def build_recovery_dashboard_metrics(
 
             medium_risk += 1
 
+            revenue_at_risk += amount
+
     # --------------------------------------------------------
     # Decision metrics
     # --------------------------------------------------------
+
+    # "Eligible" means the recovery policy allows it, which is stricter than
+    # being flagged as risky (for example: too many failed attempts).
+    eligible_ids = {
+        item.get("payment_id")
+        for item in analysis.get("policy_results", [])
+        if item.get("eligible")
+    }
 
     eligible_transactions = 0
     eligible_amount = 0.0
@@ -167,15 +177,13 @@ def build_recovery_dashboard_metrics(
             )
         )
 
-        if action in {
-            "MANUAL_REVIEW",
-            "RECOVERY_REVIEW",
-        }:
+        if decision.get("payment_id") in eligible_ids:
 
             eligible_transactions += 1
+
             eligible_amount += amount
 
-        if requires_approval:
+        if requires_approval and decision.get("payment_id") in eligible_ids:
 
             approval_required += 1
 
@@ -351,10 +359,8 @@ def display_decision_breakdown(
                     0,
                 )
                 / max(
-                    metrics.get(
-                        "eligible_transactions",
-                        1,
-                    ),
+                    metrics.get("manual_review", 0)
+                    + metrics.get("recovery_review", 0),
                     1,
                 ),
                 1.0,
@@ -381,10 +387,8 @@ def display_decision_breakdown(
                     0,
                 )
                 / max(
-                    metrics.get(
-                        "eligible_transactions",
-                        1,
-                    ),
+                    metrics.get("manual_review", 0)
+                    + metrics.get("recovery_review", 0),
                     1,
                 ),
                 1.0,
@@ -424,6 +428,12 @@ def display_priority_table(
         "🎯 Recovery Priority Queue"
     )
 
+    allowed_ids = {
+        result.get("payment_id")
+        for result in analysis.get("policy_results", [])
+        if result.get("eligible")
+    }
+
     rows = []
 
     for item in prioritized[:10]:
@@ -451,6 +461,13 @@ def display_priority_table(
                         "UNKNOWN",
                     ),
 
+                "Recovery allowed":
+                    (
+                        "Yes"
+                        if item.get("payment_id") in allowed_ids
+                        else "No"
+                    ),
+
                 "Action":
                     item.get(
                         "action",
@@ -473,7 +490,7 @@ def display_priority_table(
 
         st.dataframe(
             rows,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 

@@ -15,6 +15,18 @@ from app.agent.mcp_tools import (
 )
 
 
+from app.config import recovery_data_source
+
+from app.money import paise_to_rupees
+
+from app.revenue_recovery.end_to_end import (
+    plan_recovery,
+)
+
+from app.revenue_recovery.recovery_policy import (
+    evaluate_batch_eligibility,
+)
+
 from app.revenue_recovery.risk_engine import (
     analyze_payments,
     build_risk_summary,
@@ -316,6 +328,12 @@ def analyze_revenue_recovery(
                 risk_results
             ),
 
+        "policy_results":
+            evaluate_batch_eligibility(
+                payments,
+                risk_results,
+            ),
+
         "root_cause_results":
             root_cause_results,
 
@@ -512,6 +530,47 @@ def build_revenue_recovery_answer(
 
 
 # ============================================================
+# RECOVERY PLAN ANSWER
+# ============================================================
+
+def build_recovery_plan_answer(
+    plan: dict,
+) -> str:
+
+    lines = []
+    opportunity = plan.get("opportunity")
+
+    if opportunity:
+        payment = opportunity["payment"]
+        lines += [
+            "### Next payment to recover",
+            "",
+            f"**Payment:** `{payment.get('payment_id')}`",
+            "",
+            f"**Amount:** ₹{payment.get('amount', 0):,.2f}",
+            "",
+            f"**Priority:** {opportunity['decision'].get('priority', 'UNKNOWN')}",
+            "",
+            f"**Why:** {opportunity['decision'].get('reason', '')}",
+            "",
+            "Nothing is sent to Razorpay until you approve it.",
+        ]
+    else:
+        lines.append("No payment can be recovered automatically right now.")
+
+    skipped = plan.get("skipped", [])
+
+    if skipped:
+        lines += ["", "**Skipped by the safety policy (follow up manually):**"]
+        lines += [
+            f"- `{item['payment_id']}` (₹{item['amount']:,.2f}): {item['reason']}"
+            for item in skipped
+        ]
+
+    return "\n".join(lines)
+
+
+# ============================================================
 # GET PAYMENT DATA
 # ============================================================
 
@@ -519,83 +578,30 @@ def get_recovery_payment_data() -> tuple[
     list[dict],
     str,
 ]:
+    """Payments to analyse, in rupees, and where they came from.
+
+    RECOVERY_DATA_SOURCE chooses between the bundled demo payments (default)
+    and live Razorpay payments. Raises if Razorpay cannot be read, so an
+    outage is never shown as "no risky payments".
     """
-    Prefer structured demo data.
 
-    Fall back to live Razorpay payment data if the
-    demo dataset does not exist.
-    """
+    if recovery_data_source() == "demo":
+        return load_sample_payments(), "demo"
 
-    # --------------------------------------------------------
-    # DEMO DATA FIRST
-    # --------------------------------------------------------
-
-    sample_payments = (
-        load_sample_payments()
+    payments = parse_payment_records(
+        mcp_razorpay_fetch_all_payments(
+            count=100,
+            skip=0,
+        )
     )
 
-
-    if sample_payments:
-
-        return (
-            sample_payments,
-            "demo",
-        )
-
-
-    # --------------------------------------------------------
-    # LIVE RAZORPAY FALLBACK
-    # --------------------------------------------------------
-
-    try:
-
-        raw_result = (
-            mcp_razorpay_fetch_all_payments(
-                count=100,
-                skip=0,
-            )
-        )
-
-
-        payments = parse_payment_records(
-            raw_result
-        )
-
-
-        return (
-            payments,
-            "razorpay",
-        )
-
-
-    except Exception:
-
-        return (
-            [],
-            "razorpay",
-        )
-
-
-# ============================================================
-# FIND HIGHEST PRIORITY PAYMENT
-# ============================================================
-
-def get_highest_priority_payment(
-    analysis: dict,
-) -> dict | None:
-
-    prioritized = analysis.get(
-        "prioritized_decisions",
-        [],
+    return (
+        [
+            {**payment, "amount": paise_to_rupees(payment.get("amount") or 0)}
+            for payment in payments
+        ],
+        "razorpay",
     )
-
-
-    if not prioritized:
-
-        return None
-
-
-    return prioritized[0]
 
 
 # ============================================================
@@ -639,9 +645,14 @@ def revenue_recovery_node(
 
     else:
 
-        payments, data_source = (
-            get_recovery_payment_data()
-        )
+        try:
+            payments, data_source = get_recovery_payment_data()
+        except Exception as error:
+            state["tool_result"] = (
+                f"I couldn't read payments from Razorpay: {error}"
+            )
+            state["recovery_status"] = "DATA_SOURCE_ERROR"
+            return state
 
 
     # --------------------------------------------------------
@@ -706,6 +717,12 @@ def revenue_recovery_node(
         analysis = analyze_revenue_recovery(
             enriched_payments
         )
+
+        plan = plan_recovery(
+            analysis
+        )
+
+        analysis["recovery_plan"] = plan
 
 
         state[
@@ -832,79 +849,13 @@ def revenue_recovery_node(
 
         if recovery_request:
 
-            top = (
-                get_highest_priority_payment(
-                    analysis
-                )
+            state["tool_result"] = build_recovery_plan_answer(
+                plan
             )
 
-
-            if top is None:
-
-                state["tool_result"] = (
-                    "I couldn't identify a recovery "
-                    "opportunity."
-                )
-
-                state["recovery_status"] = (
-                    "NO_OPPORTUNITY"
-                )
-
+            if plan["opportunity"] is None:
+                state["recovery_status"] = "NO_OPPORTUNITY"
                 return state
-
-
-            payment_id = top.get(
-                "payment_id",
-                "unknown",
-            )
-
-
-            amount = top.get(
-                "amount",
-                0,
-            )
-
-
-            priority = top.get(
-                "priority",
-                "UNKNOWN",
-            )
-
-
-            action = top.get(
-                "action",
-                "UNKNOWN",
-            )
-
-
-            approval = top.get(
-                "requires_approval",
-                True,
-            )
-
-
-            state["tool_result"] = (
-
-                "### Highest-Priority Recovery\n\n"
-
-                f"**Payment:** `{payment_id}`\n\n"
-
-                f"**Amount:** ₹{amount}\n\n"
-
-                f"**Priority:** **{priority}**\n\n"
-
-                f"**Recommended action:** "
-                f"**{action}**\n\n"
-
-                f"**Approval required:** "
-                f"**{approval}**\n\n"
-
-                "The recovery action will not be executed "
-                "automatically. Explicit user approval is "
-                "required."
-
-            )
-
 
         else:
 
@@ -964,7 +915,7 @@ __all__ = [
 
     "get_recovery_payment_data",
 
-    "get_highest_priority_payment",
+    "build_recovery_plan_answer",
 
     "revenue_recovery_node",
 

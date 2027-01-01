@@ -1,105 +1,33 @@
-from app.mcp_client.razorpay_client import (
-    call_razorpay_tool
-)
+"""Runs a Razorpay MCP tool and turns its result into text."""
+
+from app.mcp_client.razorpay_client import call_razorpay_tool
 
 
-# ============================================================
-# EXECUTE RAZORPAY TOOL
-# ============================================================
+class RazorpayToolError(RuntimeError):
+    """Razorpay did not complete the operation."""
 
-def execute_razorpay_tool(
-    tool_name: str,
-    arguments: dict | None = None
-) -> str:
 
-    if arguments is None:
-        arguments = {}
-
-    print(
-        "\n[RAZORPAY AGENT TOOL]"
-    )
-
-    print(
-        f"Tool: {tool_name}"
-    )
-
-    print(
-        f"Arguments: {arguments}"
-    )
-
-    result = call_razorpay_tool(
-        tool_name,
-        arguments
-    )
-
+def execute_razorpay_tool(tool_name: str, arguments: dict | None = None) -> str:
+    result = call_razorpay_tool(tool_name, arguments)
     text = extract_result(result)
-
-    print(
-        "\n[RAZORPAY TOOL RESULT]"
-    )
-
-    print(text)
-
+    # MCP reports a refused operation as a normal result with an error flag,
+    # so it has to be checked here or a failure looks like a success.
+    if getattr(result, "is_error", False) or getattr(result, "isError", False):
+        raise RazorpayToolError(text or f"Razorpay rejected {tool_name}.")
     return text
 
 
-# ============================================================
-# EXTRACT RESULT
-# ============================================================
-
 def extract_result(result) -> str:
-
     if result is None:
         return ""
-
-    # --------------------------------------------------------
-    # Text content
-    # --------------------------------------------------------
-
-    if hasattr(result, "content"):
-
-        texts = []
-
-        for item in result.content:
-
-            if hasattr(item, "text"):
-
-                texts.append(
-                    item.text
-                )
-
-        if texts:
-
-            return "\n".join(texts)
-
-    # --------------------------------------------------------
-    # Structured content
-    # --------------------------------------------------------
-
-    if hasattr(
-        result,
-        "structured_content"
-    ):
-
-        structured = (
-            result.structured_content
-        )
-
-        if structured:
-
-            if isinstance(
-                structured,
-                dict
-            ):
-
-                if "result" in structured:
-
-                    return str(
-                        structured["result"]
-                    )
-
-                return str(
-                    structured
-                )
-
-    return str(result)
+    texts = [
+        item.text
+        for item in (getattr(result, "content", None) or [])
+        if hasattr(item, "text")
+    ]
+    if texts:
+        return "\n".join(texts)
+    structured = getattr(result, "structured_content", None)
+    if isinstance(structured, dict) and "result" in structured:
+        return str(structured["result"])
+    return str(structured or result)

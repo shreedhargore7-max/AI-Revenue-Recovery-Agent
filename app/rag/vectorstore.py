@@ -1,131 +1,41 @@
-from pathlib import Path
+"""ChromaDB store for the uploaded PDF."""
+
+from functools import lru_cache
+
 import chromadb
 
+from app.config import PROJECT_ROOT
 
-# ==========================================
-# PROJECT PATH
-# ==========================================
-
-PROJECT_DIR = Path(__file__).resolve().parents[2]
-
-CHROMA_PATH = PROJECT_DIR / "chroma_db"
+CHROMA_PATH = PROJECT_ROOT / "chroma_db"
+COLLECTION_NAME = "pdf_documents"
 
 
-# ==========================================
-# CHROMADB CLIENT
-# ==========================================
-
-client = chromadb.PersistentClient(
-    path=str(CHROMA_PATH)
-)
+@lru_cache(maxsize=1)
+def _client():
+    return chromadb.PersistentClient(path=str(CHROMA_PATH))
 
 
-# ==========================================
-# COLLECTION
-# ==========================================
+def _collection():
+    return _client().get_or_create_collection(name=COLLECTION_NAME)
 
-collection = client.get_or_create_collection(
-    name="pdf_documents"
-)
-
-
-# ==========================================
-# STORE EMBEDDINGS
-# ==========================================
-
-def store_embeddings(chunks, embeddings):
-
-    ids = [
-        f"chunk_{i}"
-        for i in range(len(chunks))
-    ]
-
-    collection.add(
-        ids=ids,
-        documents=chunks,
-        embeddings=embeddings.tolist()
-    )
-
-    print(
-        f"Stored {len(chunks)} chunks in ChromaDB."
-    )
-
-
-# ==========================================
-# CLEAR COLLECTION
-# ==========================================
-
-def clear_collection():
-
-    global collection
-
-    print("\nClearing existing PDF collection...")
-
-    client.delete_collection(
-        name="pdf_documents"
-    )
-
-    collection = client.get_or_create_collection(
-        name="pdf_documents"
-    )
-
-    print("PDF collection cleared.")
-
-
-# ==========================================
-# REPLACE DOCUMENT
-# ==========================================
 
 def replace_document(chunks, embeddings):
-
-    clear_collection()
-
-    store_embeddings(
-        chunks,
-        embeddings
+    """Store a document, replacing the one stored before."""
+    _collection()
+    _client().delete_collection(name=COLLECTION_NAME)
+    _collection().add(
+        ids=[f"chunk_{i}" for i in range(len(chunks))],
+        documents=chunks,
+        embeddings=embeddings.tolist(),
     )
 
-
-# ==========================================
-# SEARCH
-# ==========================================
 
 def search(query_embedding, top_k=3):
-
-    results = collection.query(
-        query_embeddings=[
-            query_embedding.tolist()
-        ],
-        n_results=top_k
+    return _collection().query(
+        query_embeddings=[query_embedding.tolist()],
+        n_results=top_k,
     )
 
-    return results
-
-
-# ==========================================
-# DATABASE INFO
-# ==========================================
 
 def get_document_count():
-
-    return collection.count()
-
-
-# ==========================================
-# TEST
-# ==========================================
-
-if __name__ == "__main__":
-
-    print("====================================")
-    print("          CHROMADB TEST")
-    print("====================================")
-
-    print("\nDatabase location:")
-    print(CHROMA_PATH)
-
-    print("\nCollection:")
-    print(collection.name)
-
-    print("\nDocuments currently stored:")
-    print(collection.count())
+    return _collection().count()

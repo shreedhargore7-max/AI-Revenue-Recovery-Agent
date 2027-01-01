@@ -1,23 +1,24 @@
+"""Central settings. Values come from `.env` in the project root.
+
+Nothing here raises at import time: the app opens and analyses the demo
+payments without any API key. Keys are only required by the call that
+really needs them.
+"""
+
 import os
 from pathlib import Path
 
 from dotenv import load_dotenv
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-# ============================================================
-# LOAD ENVIRONMENT
-# ============================================================
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-
-ENV_FILE = PROJECT_ROOT / ".env"
-
-load_dotenv(ENV_FILE)
+load_dotenv(PROJECT_ROOT / ".env")
+load_dotenv(PROJECT_ROOT / "app" / ".env")  # older location, still supported
 
 
-# ============================================================
-# HELPERS
-# ============================================================
+class ConfigurationError(RuntimeError):
+    """A setting needed for the requested operation is missing."""
+
 
 def get_env(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
@@ -25,105 +26,26 @@ def get_env(name: str, default: str = "") -> str:
 
 def require_env(name: str) -> str:
     value = get_env(name)
-
     if not value:
-        raise RuntimeError(
-            f"Required environment variable '{name}' is missing."
+        raise ConfigurationError(
+            f"{name} is not set. Add it to the .env file (see .env.example)."
         )
-
     return value
 
 
-# ============================================================
-# AI CONFIGURATION
-# ============================================================
+def is_dry_run() -> bool:
+    """Whether recovery actions are simulated instead of sent to Razorpay.
 
-GEMINI_API_KEY = get_env("GEMINI_API_KEY")
-
-HF_TOKEN = get_env("HF_TOKEN")
-
-
-# ============================================================
-# RAZORPAY CONFIGURATION
-# ============================================================
-
-RAZORPAY_KEY_ID = get_env("RAZORPAY_KEY_ID")
-
-RAZORPAY_KEY_SECRET = get_env("RAZORPAY_KEY_SECRET")
+    RAZORPAY_DRY_RUN decides when it is set. Otherwise the app simulates
+    until both Razorpay keys are configured.
+    """
+    flag = get_env("RAZORPAY_DRY_RUN").lower()
+    if flag:
+        return flag not in {"0", "false", "no", "off"}
+    return not (get_env("RAZORPAY_KEY_ID") and get_env("RAZORPAY_KEY_SECRET"))
 
 
-# ============================================================
-# APPLICATION CONFIGURATION
-# ============================================================
-
-APP_ENV = get_env(
-    "APP_ENV",
-    "development"
-)
-
-LOG_LEVEL = get_env(
-    "LOG_LEVEL",
-    "INFO"
-)
-
-
-# ============================================================
-# VALIDATION
-# ============================================================
-
-def validate_configuration(
-    require_gemini: bool = False,
-    require_razorpay: bool = False,
-):
-    missing = []
-
-    if require_gemini and not GEMINI_API_KEY:
-        missing.append("GEMINI_API_KEY")
-
-    if require_razorpay:
-        if not RAZORPAY_KEY_ID:
-            missing.append("RAZORPAY_KEY_ID")
-
-        if not RAZORPAY_KEY_SECRET:
-            missing.append("RAZORPAY_KEY_SECRET")
-
-    if missing:
-        raise RuntimeError(
-            "Missing required environment variables: "
-            + ", ".join(missing)
-        )
-
-    return True
-
-
-# ============================================================
-# SAFE CONFIGURATION SUMMARY
-# ============================================================
-
-def configuration_status():
-
-    return {
-        "environment": APP_ENV,
-        "log_level": LOG_LEVEL,
-        "gemini_configured": bool(GEMINI_API_KEY),
-        "huggingface_configured": bool(HF_TOKEN),
-        "razorpay_configured": bool(
-            RAZORPAY_KEY_ID
-            and RAZORPAY_KEY_SECRET
-        ),
-    }
-
-
-__all__ = [
-    "PROJECT_ROOT",
-    "GEMINI_API_KEY",
-    "HF_TOKEN",
-    "RAZORPAY_KEY_ID",
-    "RAZORPAY_KEY_SECRET",
-    "APP_ENV",
-    "LOG_LEVEL",
-    "get_env",
-    "require_env",
-    "validate_configuration",
-    "configuration_status",
-]
+def recovery_data_source() -> str:
+    """`demo` (bundled sample payments) or `razorpay` (live payments)."""
+    source = get_env("RECOVERY_DATA_SOURCE", "demo").lower()
+    return "razorpay" if source == "razorpay" else "demo"
