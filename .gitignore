@@ -1,32 +1,21 @@
-# Environment / secrets
+# Secrets
 .env
 .env.*
 !.env.example
 
-# Python
-__pycache__/
-*.py[cod]
-*.pyo
-
-# Testing
-.pytest_cache/
-.coverage
-htmlcov/
-
-# Virtual environment
-.venv/
-venv/
-
-# Logs
+# Created while running
 logs/
-*.log
-
-# Runtime memory / chat data
+chroma_db/
 memory.json
 data/chat_history.json
 
-# Local databases / vector stores
-chroma_db/
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.venv/
+venv/
 
 # OS / editor
 .DS_Store

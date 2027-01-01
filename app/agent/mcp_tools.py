@@ -9,6 +9,8 @@
 #   - Chat history
 #   - PDF / RAG
 #
+# Amounts are rupees here; they are converted to paise for Razorpay.
+#
 # Razorpay tools:
 #   - Payments
 #   - Orders
@@ -26,6 +28,7 @@
 
 from app.mcp_client.client import MCPClient
 from app.agent.razorpay_tools import execute_razorpay_tool
+from app.money import rupees_to_paise
 
 
 # ============================================================
@@ -210,32 +213,15 @@ def razorpay_call(
     tool_name: str,
     arguments: dict | None = None
 ) -> str:
+    """Call Razorpay. Raises when the operation fails.
 
-    if arguments is None:
-        arguments = {}
-
-    print(
-        f"\n[MCP] Razorpay {tool_name}"
+    Failures must not be returned as text: a caller would report
+    "payment link created" for a link that does not exist.
+    """
+    return execute_razorpay_tool(
+        tool_name,
+        arguments or {}
     )
-
-    print(
-        f"[MCP] Arguments: {arguments}"
-    )
-
-    try:
-
-        return execute_razorpay_tool(
-            tool_name,
-            arguments
-        )
-
-    except Exception as e:
-
-        print(
-            f"[RAZORPAY ERROR] {e}"
-        )
-
-        return f"Razorpay operation failed: {e}"
 
 
 # ============================================================
@@ -299,7 +285,7 @@ def mcp_razorpay_fetch_payment_card_details(
 
 def mcp_razorpay_capture_payment(
     payment_id: str,
-    amount: int | None = None,
+    amount: float | None = None,
     currency: str = "INR"
 ) -> str:
 
@@ -309,7 +295,7 @@ def mcp_razorpay_capture_payment(
     }
 
     if amount is not None:
-        arguments["amount"] = amount
+        arguments["amount"] = rupees_to_paise(amount)
 
     return razorpay_call(
         "capture_payment",
@@ -361,14 +347,14 @@ def mcp_razorpay_fetch_order(
 # ------------------------------------------------------------
 
 def mcp_razorpay_create_order(
-    amount: int,
+    amount: float,
     currency: str = "INR",
     receipt: str | None = None,
     notes: dict | None = None
 ) -> str:
 
     arguments = {
-        "amount": amount,
+        "amount": rupees_to_paise(amount),
         "currency": currency
     }
 
@@ -467,7 +453,7 @@ def mcp_razorpay_fetch_refund(
 
 def mcp_razorpay_create_refund(
     payment_id: str,
-    amount: int | None = None,
+    amount: float | None = None,
     speed: str | None = None,
     notes: dict | None = None,
     receipt: str | None = None
@@ -478,7 +464,7 @@ def mcp_razorpay_create_refund(
     }
 
     if amount is not None:
-        arguments["amount"] = amount
+        arguments["amount"] = rupees_to_paise(amount)
 
     if speed:
         arguments["speed"] = speed
@@ -527,7 +513,7 @@ def mcp_razorpay_update_refund(
 # ------------------------------------------------------------
 
 def mcp_razorpay_create_payment_link(
-    amount: int,
+    amount: float,
     description: str,
     currency: str = "INR",
     customer_name: str | None = None,
@@ -537,7 +523,7 @@ def mcp_razorpay_create_payment_link(
 ) -> str:
 
     arguments = {
-        "amount": amount,
+        "amount": rupees_to_paise(amount),
         "currency": currency,
         "description": description
     }
@@ -601,7 +587,6 @@ def mcp_razorpay_fetch_payment_link(
 def mcp_razorpay_update_payment_link(
     payment_link_id: str,
     reference_id: str | None = None,
-    description: str | None = None,
     expire_by: int | None = None
 ) -> str:
 
@@ -612,8 +597,6 @@ def mcp_razorpay_update_payment_link(
     if reference_id is not None:
         arguments["reference_id"] = reference_id
 
-    if description is not None:
-        arguments["description"] = description
 
     if expire_by is not None:
         arguments["expire_by"] = expire_by
@@ -647,13 +630,17 @@ def mcp_razorpay_payment_link_notify(
 # ------------------------------------------------------------
 
 def mcp_razorpay_payment_link_upi_create(
-    payment_link_id: str
+    amount: float,
+    description: str,
+    currency: str = "INR"
 ) -> str:
 
     return razorpay_call(
         "payment_link_upi_create",
         {
-            "payment_link_id": payment_link_id
+            "amount": rupees_to_paise(amount),
+            "currency": currency,
+            "description": description
         }
     )
 
@@ -673,7 +660,7 @@ def mcp_razorpay_fetch_settlements(
 ) -> str:
 
     return razorpay_call(
-        "fetch_settlements",
+        "fetch_all_settlements",
         {
             "count": count,
             "skip": skip
@@ -694,7 +681,7 @@ def mcp_razorpay_fetch_all_settlements(
 ) -> str:
 
     return razorpay_call(
-        "fetch_settlements",
+        "fetch_all_settlements",
         {
             "count": count,
             "skip": skip
@@ -711,7 +698,7 @@ def mcp_razorpay_fetch_settlement(
 ) -> str:
 
     return razorpay_call(
-        "fetch_settlement",
+        "fetch_settlement_with_id",
         {
             "settlement_id": settlement_id
         }
@@ -728,7 +715,7 @@ def mcp_razorpay_fetch_settlement(
 # ------------------------------------------------------------
 
 def mcp_razorpay_create_qr_code(
-    payment_amount: int,
+    payment_amount: float,
     description: str = "",
     name: str = "Razorpay QR",
     usage: str = "single_use",
@@ -740,7 +727,7 @@ def mcp_razorpay_create_qr_code(
         "name": name,
         "usage": usage,
         "fixed_amount": fixed_amount,
-        "payment_amount": payment_amount
+        "payment_amount": rupees_to_paise(payment_amount)
     }
 
     if description:
@@ -762,7 +749,7 @@ def mcp_razorpay_create_qr_code(
 # ------------------------------------------------------------
 
 def mcp_razorpay_initiate_payment(
-    amount: int,
+    amount: float,
     currency: str = "INR",
     email: str | None = None,
     contact: str | None = None,
@@ -770,7 +757,7 @@ def mcp_razorpay_initiate_payment(
 ) -> str:
 
     arguments = {
-        "amount": amount,
+        "amount": rupees_to_paise(amount),
         "currency": currency
     }
 

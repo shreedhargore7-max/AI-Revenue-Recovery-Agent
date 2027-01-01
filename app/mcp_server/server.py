@@ -2,7 +2,7 @@ import sys
 
 from mcp.server import MCPServer
 
-from app.memory.memory_tool import search_memory, save_memory
+from app.memory.memory_tool import search_memory, add_memory
 from app.chat_history.chat_history_tool import search_chat_history
 
 
@@ -44,7 +44,7 @@ async def memory_search(query: str) -> str:
 async def memory_save(text: str) -> str:
 
     try:
-        result = save_memory(text)
+        result = add_memory(text)
 
         if result:
             return "Memory saved successfully."

@@ -1,8 +1,22 @@
 import pytest
 
+from app.agent import unified_agent
 from app.agent.unified_agent import (
     graph,
 )
+
+
+@pytest.fixture(autouse=True)
+def offline_services(fake_llm, monkeypatch):
+    monkeypatch.setattr(
+        unified_agent, "search_pdf", lambda question: ["RAG means retrieval."]
+    )
+    monkeypatch.setattr(
+        unified_agent, "mcp_razorpay_fetch_all_orders", lambda **_: "6 orders"
+    )
+    monkeypatch.setattr(
+        unified_agent, "mcp_chat_history_search", lambda question: "Earlier chat"
+    )
 
 
 # ============================================================
@@ -257,3 +271,24 @@ def test_agent_returns_state():
     assert "tool" in result
 
     assert "answer" in result
+
+
+# ============================================================
+# RECOVERY NUMBERS NEVER PASS THROUGH THE LANGUAGE MODEL
+# ============================================================
+
+def test_recovery_answer_does_not_use_the_llm(fake_llm):
+
+    result = run_agent("Which payments are at risk?")
+
+    assert result["tool"] == "revenue_recovery"
+    assert "pay_DEMO007" in result["answer"]
+    assert fake_llm == []
+
+
+def test_recover_request_names_the_allowed_payment():
+
+    result = run_agent("Recover the highest-priority payment")
+
+    assert "pay_DEMO003" in result["answer"]
+    assert "Skipped by the safety policy" in result["answer"]

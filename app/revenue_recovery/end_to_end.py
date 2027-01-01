@@ -1,366 +1,166 @@
-# ============================================================
-# REVENUE RECOVERY - END TO END WORKFLOW
-# ============================================================
+"""The one path from analysed payments to an executed recovery.
 
+    analysis -> policy -> strategy -> human approval -> guardrails -> execution
+
+The Streamlit app and the tests both use this module, so what is tested is
+what runs.
+"""
+
+import json
 from typing import Any, Callable
 
-from app.revenue_recovery.agent_node import (
-    analyze_revenue_recovery,
+from app.revenue_recovery import audit
+from app.revenue_recovery.guardrails import (
+    evaluate_execution_guardrails,
+    register_executed_operation,
+)
+from app.revenue_recovery.mcp_executor import recovery_executor
+from app.revenue_recovery.recovery_workflow import (
+    ALLOWED_RECOVERY_ACTIONS,
+    STATUS_EXECUTED,
+    analyze_recovery_opportunity,
+    check_recovery_policy,
+    execute_recovery,
+    request_recovery_approval,
+    select_workflow_strategy,
 )
 
-from app.revenue_recovery.approval import (
-    build_approval_request,
-    approve_recovery,
-    can_execute_recovery,
-)
-
-from app.revenue_recovery.audit import (
-    record_recovery_event,
-)
-
-from app.revenue_recovery.mcp_executor import (
-    recovery_executor,
-)
+EVENT_EXECUTED = "RECOVERY_EXECUTED"
+MODE_LIVE = "live"
 
 
-# ============================================================
-# END-TO-END ANALYSIS
-# ============================================================
+def load_executed_operations() -> set[str]:
+    """Recoveries already sent to Razorpay, read back from the audit log.
 
-def analyze_recovery_request(
-    payments: list[dict],
-) -> dict:
+    Reading the log (instead of keeping a set in memory) means a restart
+    cannot cause the same payment to be recovered twice.
     """
-    Analyze payment data and return prioritized
-    recovery opportunities.
+    executed: set[str] = set()
+    if not audit.AUDIT_FILE.exists():
+        return executed
+    for line in audit.AUDIT_FILE.read_text(encoding="utf-8").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("event_type") == EVENT_EXECUTED and event.get("status") == MODE_LIVE:
+            register_executed_operation(
+                event.get("payment_id"), event.get("action"), executed
+            )
+    return executed
+
+
+def plan_recovery(
+    analysis: dict,
+    policy: dict | None = None,
+    executed_operations: set[str] | None = None,
+) -> dict:
+    """Pick the highest-priority payment that policy allows us to recover.
+
+    Returns {"opportunity": ... or None, "skipped": [...]}, where `skipped`
+    explains every higher-priority payment that was passed over.
     """
+    if executed_operations is None:
+        executed_operations = load_executed_operations()
 
-    analysis = analyze_revenue_recovery(
-        payments
-    )
-
-    return analysis
-
-
-# ============================================================
-# SELECT TOP OPPORTUNITY
-# ============================================================
-
-def select_top_opportunity(
-    analysis: dict,
-) -> dict | None:
-
-    prioritized = analysis.get(
-        "prioritized_decisions",
-        []
-    )
-
-    if not prioritized:
-        return None
-
-    return prioritized[0]
-
-
-# ============================================================
-# BUILD APPROVAL REQUEST
-# ============================================================
-
-def build_top_approval_request(
-    payments: list[dict],
-    analysis: dict,
-) -> dict | None:
-
-    opportunity = select_top_opportunity(
-        analysis
-    )
-
-    if not opportunity:
-        return None
-
-    payment_id = opportunity.get(
-        "payment_id"
-    )
-
-    payment = next(
-        (
-            item
-            for item in payments
-            if item.get("payment_id")
-            == payment_id
-        ),
-        None,
-    )
-
-    if payment is None:
-        return None
-
-    return build_approval_request(
-        payment=payment,
-        decision=opportunity,
-    )
-
-
-# ============================================================
-# APPROVAL
-# ============================================================
-
-def process_approval(
-    approval_request: dict,
-    approved: bool,
-) -> dict:
-
-    result = approve_recovery(
-        approval_request,
-        approved=approved,
-    )
-
-    event_type = (
-        "RECOVERY_APPROVED"
-        if approved
-        else "RECOVERY_REJECTED"
-    )
-
-    record_recovery_event(
-        event_type=event_type,
-        payment_id=result.get(
-            "payment_id"
-        ),
-        action=result.get(
-            "action"
-        ),
-        status=result.get(
-            "status"
-        ),
-        amount=result.get(
-            "amount"
-        ),
-        details=result.get(
-            "approval_reason",
-            ""
-        ),
-    )
-
-    return result
-
-
-# ============================================================
-# EXECUTION
-# ============================================================
-
-def execute_approved_recovery(
-    approval_result: dict,
-    payment: dict,
-    *,
-    dry_run: bool = True,
-    executor: Callable[..., Any] | None = None,
-) -> dict:
-
-    if not can_execute_recovery(
-        approval_result
-    ):
-
-        return {
-            "success": False,
-            "executed": False,
-            "status": "BLOCKED",
-            "reason": (
-                "Recovery has not been approved."
-            ),
-        }
-
-    # --------------------------------------------------------
-    # Use injected executor when supplied
-    # --------------------------------------------------------
-
-    if executor is not None:
-
-        execution = executor(
-            payment=payment,
-            action=approval_result.get(
-                "action"
-            ),
-        )
-
-    else:
-
-        execution = recovery_executor(
-            payment=payment,
-            action=approval_result.get(
-                "action"
-            ),
-            dry_run=dry_run,
-        )
-
-    # --------------------------------------------------------
-    # AUDIT EXECUTION
-    # --------------------------------------------------------
-
-    if execution.get(
-        "executed",
-        False
-    ):
-
-        event_type = "RECOVERY_EXECUTED"
-
-    else:
-
-        event_type = "RECOVERY_EXECUTION_BLOCKED"
-
-    record_recovery_event(
-        event_type=event_type,
-        payment_id=payment.get(
-            "payment_id"
-        ),
-        action=approval_result.get(
-            "action"
-        ),
-        status=execution.get(
-            "mode",
-            "UNKNOWN"
-        ),
-        amount=payment.get(
-            "amount"
-        ),
-        details=execution.get(
-            "reason",
-            execution.get(
-                "execution_reason",
-                ""
-            )
-        ),
-    )
-
-    return execution
-
-
-# ============================================================
-# COMPLETE WORKFLOW
-# ============================================================
-
-def run_end_to_end_recovery(
-    payments: list[dict],
-    *,
-    approved: bool = False,
-    dry_run: bool = True,
-    executor: Callable[..., Any] | None = None,
-) -> dict:
-
-    # --------------------------------------------------------
-    # STEP 1 — ANALYSIS
-    # --------------------------------------------------------
-
-    analysis = analyze_recovery_request(
-        payments
-    )
-
-    # --------------------------------------------------------
-    # STEP 2 — SELECT TOP OPPORTUNITY
-    # --------------------------------------------------------
-
-    top_opportunity = (
-        select_top_opportunity(
-            analysis
-        )
-    )
-
-    if top_opportunity is None:
-
-        return {
-            "status": "NO_OPPORTUNITY",
-            "analysis": analysis,
-            "approval": None,
-            "execution": None,
-        }
-
-    # --------------------------------------------------------
-    # STEP 3 — APPROVAL REQUEST
-    # --------------------------------------------------------
-
-    approval_request = (
-        build_top_approval_request(
-            payments,
-            analysis,
-        )
-    )
-
-    if approval_request is None:
-
-        return {
-            "status": "APPROVAL_FAILED",
-            "analysis": analysis,
-            "approval": None,
-            "execution": None,
-        }
-
-    # --------------------------------------------------------
-    # STEP 4 — PROCESS APPROVAL
-    # --------------------------------------------------------
-
-    approval_result = process_approval(
-        approval_request,
-        approved=approved,
-    )
-
-    # --------------------------------------------------------
-    # STEP 5 — FIND PAYMENT
-    # --------------------------------------------------------
-
-    payment = next(
-        (
-            item
-            for item in payments
-            if item.get("payment_id")
-            == approval_result.get(
-                "payment_id"
-            )
-        ),
-        None,
-    )
-
-    if payment is None:
-
-        return {
-            "status": "PAYMENT_NOT_FOUND",
-            "analysis": analysis,
-            "approval": approval_result,
-            "execution": None,
-        }
-
-    # --------------------------------------------------------
-    # STEP 6 — EXECUTE
-    # --------------------------------------------------------
-
-    execution = execute_approved_recovery(
-        approval_result,
-        payment,
-        dry_run=dry_run,
-        executor=executor,
-    )
-
-    return {
-        "status": execution.get(
-            "mode",
-            "UNKNOWN"
-        ),
-        "analysis": analysis,
-        "top_opportunity":
-            top_opportunity,
-        "approval":
-            approval_result,
-        "execution":
-            execution,
+    payments = {
+        payment.get("payment_id"): payment
+        for payment in analysis.get("payments", [])
     }
+    skipped = []
+
+    for decision in analysis.get("prioritized_decisions", []):
+        payment_id = decision.get("payment_id")
+        action = decision.get("action")
+        payment = payments.get(payment_id)
+        if payment is None or action not in ALLOWED_RECOVERY_ACTIONS:
+            continue
+
+        opportunity = select_workflow_strategy(
+            check_recovery_policy(analyze_recovery_opportunity(payment), policy)
+        )
+        if f"{payment_id}:{action}" in executed_operations:
+            reason = "A recovery payment link was already created."
+        elif not opportunity.get("strategy_allowed"):
+            reason = opportunity.get("policy_reason", "Not allowed by policy.")
+        else:
+            return {"opportunity": opportunity, "skipped": skipped}
+
+        skipped.append(
+            {
+                "payment_id": payment_id,
+                "amount": payment.get("amount", 0),
+                "reason": reason,
+            }
+        )
+
+    return {"opportunity": None, "skipped": skipped}
 
 
-# ============================================================
-# EXPORTS
-# ============================================================
+def execute_recovery_plan(
+    plan: dict,
+    *,
+    approved: bool,
+    dry_run: bool = True,
+    executor: Callable[..., Any] | None = None,
+    executed_operations: set[str] | None = None,
+) -> dict:
+    """Carry out a plan after the human answered. Every outcome is audited."""
+    opportunity = plan.get("opportunity")
+    if not opportunity:
+        return _outcome("NO_OPPORTUNITY", "No payment is eligible for recovery.")
 
-__all__ = [
-    "analyze_recovery_request",
-    "select_top_opportunity",
-    "build_top_approval_request",
-    "process_approval",
-    "execute_approved_recovery",
-    "run_end_to_end_recovery",
-]
+    payment = opportunity["payment"]
+    action = opportunity["decision"]["action"]
+
+    def finish(event_type: str, status: str, reason: str, **extra) -> dict:
+        audit.record_recovery_event(
+            event_type=event_type,
+            payment_id=payment.get("payment_id"),
+            action=action,
+            status=extra.get("mode", status),
+            amount=payment.get("amount"),
+            details=reason,
+        )
+        return _outcome(status, reason, **extra)
+
+    if approved is not True:
+        return finish("RECOVERY_REJECTED", "REJECTED", "The merchant did not approve.")
+
+    if executed_operations is None:
+        executed_operations = load_executed_operations()
+    guard = evaluate_execution_guardrails(
+        payment, action, approved, executed_operations=executed_operations
+    )
+    if not guard["allowed"]:
+        return finish("RECOVERY_EXECUTION_BLOCKED", "BLOCKED", guard["reason"])
+
+    def run_live(payment: dict, action: str) -> dict:
+        return recovery_executor(payment=payment, action=action, dry_run=False)
+
+    result = execute_recovery(
+        request_recovery_approval(opportunity, approved=True),
+        executor=executor or run_live,
+        dry_run=dry_run,
+    )
+    reason = result.get("execution_reason", "")
+    if result.get("status") != STATUS_EXECUTED:
+        return finish("RECOVERY_EXECUTION_FAILED", "FAILED", reason)
+    if dry_run:
+        return finish("RECOVERY_DRY_RUN", "DRY_RUN", reason, mode="dry_run")
+
+    register_executed_operation(
+        payment.get("payment_id"), action, executed_operations
+    )
+    return finish(
+        EVENT_EXECUTED,
+        "EXECUTED",
+        reason,
+        executed=True,
+        mode=MODE_LIVE,
+        result=result["execution"]["result"],
+    )
+
+
+def _outcome(status: str, reason: str, *, executed: bool = False, **extra) -> dict:
+    return {"status": status, "executed": executed, "reason": reason, **extra}

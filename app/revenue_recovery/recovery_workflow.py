@@ -836,6 +836,14 @@ def execute_recovery(
             action=action,
         )
 
+        if (
+            isinstance(result, dict)
+            and result.get("success") is False
+        ):
+            raise RuntimeError(
+                result.get("reason", "The operation was not completed.")
+            )
+
         return {
             **opportunity,
 

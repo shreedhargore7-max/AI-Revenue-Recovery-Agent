@@ -91,9 +91,7 @@ def execute_approved_action(
 
     try:
 
-        amount = int(
-            float(amount)
-        )
+        amount = round(float(amount), 2)
 
     except (
         TypeError,

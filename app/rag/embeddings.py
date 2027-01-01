@@ -1,35 +1,16 @@
-from sentence_transformers import SentenceTransformer
+"""Text embeddings. The model is loaded on first use, not at import."""
+
+from functools import lru_cache
+
+MODEL_NAME = "all-MiniLM-L6-v2"
 
 
-# Load embedding model
-model = SentenceTransformer("all-MiniLM-L6-v2")
+@lru_cache(maxsize=1)
+def _model():
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer(MODEL_NAME)
 
 
 def create_embeddings(chunks):
-    """
-    Convert text chunks into embedding vectors.
-    """
-
-    embeddings = model.encode(
-        chunks,
-        convert_to_numpy=True
-    )
-
-    return embeddings
-
-
-if __name__ == "__main__":
-
-    test_chunks = [
-        "RAG stands for Retrieval Augmented Generation.",
-        "Machine learning is a branch of artificial intelligence.",
-        "Python is a programming language."
-    ]
-
-    embeddings = create_embeddings(test_chunks)
-
-    print("Number of chunks:", len(test_chunks))
-    print("Embedding shape:", embeddings.shape)
-
-    print("\nFirst embedding:")
-    print(embeddings[0])
+    return _model().encode(chunks, convert_to_numpy=True)
